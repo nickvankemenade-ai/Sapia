@@ -86,9 +86,10 @@ output under `nickvankemenade/sapia-train`).
 - **Accelerator: TPU v5e-8**, **Internet: On**.
 - **Add Input**: the three data datasets (they stay attached).
 - **Add-ons -> Secrets**, each ticked for this notebook:
-  - `KAGGLE_USERNAME` and `KAGGLE_KEY`: a Kaggle API key (kaggle.com -> Settings -> API -> Create
-    New Token; the downloaded kaggle.json holds both). With it each session downloads the
-    previous session's checkpoint by itself. (A newer-style token works as `KAGGLE_API_TOKEN`.)
+  - `KAGGLE_API_TOKEN`: a Kaggle API token (kaggle.com -> Settings -> API -> create a token,
+    `KGAT_...`). With it each session downloads the previous session's checkpoint by itself.
+    (An older-style key pair works too, as `KAGGLE_USERNAME` + `KAGGLE_KEY`.) Never paste the
+    token anywhere else.
   - `SAPIA_NTFY_TOPIC` (optional): phone updates via ntfy, a silent loss/MFU message every 15
     minutes plus alerts for start/end, crashes and every 1B tokens.
 

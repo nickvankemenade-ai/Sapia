@@ -150,6 +150,8 @@ def ensure_packages(backend: str, log=print) -> None:
     if importlib.util.find_spec("torch") is None:
         log("[kaggle] installing PyTorch (CPU, for checkpoints) ...")
         subprocess.run(pip + ["torch", "--index-url", "https://download.pytorch.org/whl/cpu"], check=True)
+    if os.environ.get("KAGGLE_API_TOKEN"):        # new-style tokens (KGAT_...) need a recent kaggle client
+        subprocess.run(pip + ["-U", "kaggle"], check=True)
     for module, package in (("yaml", "pyyaml"), ("tokenizers", "tokenizers"), ("kaggle", "kaggle")):
         if importlib.util.find_spec(module) is None:
             subprocess.run(pip + [package], check=True)
