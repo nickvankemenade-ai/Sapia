@@ -102,6 +102,22 @@ The only cell:
 
 **Every session:** open the notebook, **Save Version -> Save & Run All (Commit)**. That's all.
 
+**Before queuing (always after a code change, at least before the first session):** check
+everything on a CPU notebook, which starts at once, so a problem never costs a TPU queue.
+Create a notebook `sapia-check`, **Accelerator: None**, **Internet: On**, the same three data
+datasets and the same secrets ticked, and run this cell interactively (just Run, no commit):
+
+```python
+!git clone -q -b design/architecture https://github.com/nickvankemenade-ai/Sapia.git /tmp/Sapia
+!cd /tmp/Sapia && python -m sapia.kaggle check
+```
+
+It does everything the TPU session does except training: reads the secrets, downloads
+`sapia-train`'s last output with the API, joins the data, decides where training would resume,
+and runs a tiny model through the real JAX training code (8 simulated devices, real data, stop
+and resume, into the anneal phase). Queue the TPU session only after it ends with
+`[check] ALL GOOD`.
+
 What `python -m sapia.kaggle train` does: reads the secrets, installs what the TPU image lacks,
 joins the attached data, downloads this notebook's last output, resumes from the newest
 checkpoint it can find (that output, or any attached input), and trains with `--tpu-jax` and

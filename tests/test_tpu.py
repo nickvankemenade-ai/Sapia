@@ -233,3 +233,32 @@ def test_kaggle_session_first_run_and_refusals(kaggle_env, monkeypatch):
         return True
     monkeypatch.setattr(kg, "fetch_previous_output", failed_last_time)
     assert kg.run_session(2.0, log=quiet) == 2 and not calls
+
+
+def test_kaggle_cli_uses_our_token_not_the_notebooks(monkeypatch):
+    from sapia import kaggle as kg
+    monkeypatch.setenv("KAGGLE_KERNEL_RUN_TYPE", "Batch")
+    monkeypatch.setenv("KAGGLE_API_V1_TOKEN", "/etc/notebook-token")
+    monkeypatch.setenv("KAGGLE_API_TOKEN", "KGAT_test")
+    env = kg.api_env()
+    assert "KAGGLE_KERNEL_RUN_TYPE" not in env and "KAGGLE_API_V1_TOKEN" not in env
+    assert env["KAGGLE_API_TOKEN"] == "KGAT_test"
+
+
+def test_kaggle_check_mode_never_trains(kaggle_env, monkeypatch):
+    kg, inputs, work, prev, calls = kaggle_env
+    monkeypatch.setattr(kg, "fetch_previous_output", lambda k, dest, log=print: True)
+    monkeypatch.setattr(kg, "smoke_test", lambda d, log=print: True)
+    assert kg.run_session(0.0, check=True, log=lambda s: None) == 0
+    assert not any("sapia.train" in c for c in calls) and not (work / "run" / "session.json").exists()
+    monkeypatch.setattr(kg, "smoke_test", lambda d, log=print: False)
+    assert kg.run_session(0.0, check=True, log=lambda s: None) == 1
+
+
+def test_kaggle_smoke_test_runs_the_real_jax_code(tmp_path):
+    pytest.importorskip("jax")
+    from sapia import kaggle as kg
+    _write_mix(tmp_path / "input" / "d", {"fineweb_edu": "main", "ultrachat": "anneal"})
+    merge_mixes(find_mixes(tmp_path / "input"), tmp_path / "mix", log=lambda s: None)
+    lines = []
+    assert kg.smoke_test(tmp_path / "mix", log=lines.append, out=tmp_path / "smoke"), "\n".join(lines)

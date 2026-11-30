@@ -1,6 +1,7 @@
 """Kaggle helpers: one-command training sessions, joining the data, finding the last checkpoint.
 
     python -m sapia.kaggle train --hours 8                     # a whole training session (see below)
+    python -m sapia.kaggle check                               # the same, on a CPU notebook, without training
     python -m sapia.kaggle merge --out /tmp/sapia-mix          # joins every attached sapia-mix
     python -m sapia.kaggle latest                              # prints the newest checkpoint folder
 
@@ -116,20 +117,25 @@ def load_secrets(log=print) -> list[str]:
     """Copy the notebook's Kaggle secrets into the environment (those not ticked are skipped)."""
     try:
         from kaggle_secrets import UserSecretsClient
-    except ImportError:
-        return [n for n in SECRETS if os.environ.get(n)]
-    client, found = UserSecretsClient(), []
+        client = UserSecretsClient()
+    except Exception as exc:  # noqa: BLE001 - not on Kaggle, or the module is missing
+        client = None
+        log(f"[kaggle] cannot read Kaggle secrets here ({type(exc).__name__}: {exc}); using the environment only")
+    found = []
     for name in SECRETS:
-        if not os.environ.get(name):
+        if not os.environ.get(name) and client is not None:
             try:
                 value = client.get_secret(name)
             except Exception:  # noqa: BLE001 - not attached to this notebook
                 value = None
             if value:
-                os.environ[name] = value
+                os.environ[name] = value.strip()
         if os.environ.get(name):
             found.append(name)
     log(f"[kaggle] secrets: {', '.join(found) if found else 'none'}")
+    token = os.environ.get("KAGGLE_API_TOKEN", "")
+    if token:      # only the public prefix and the length, never the token itself
+        log(f"[kaggle] KAGGLE_API_TOKEN: {token[:5]}... ({len(token)} characters)")
     return found
 
 
@@ -167,9 +173,9 @@ def fetch_previous_output(kernel: str, dest: Path, log=print) -> Optional[bool]:
         return None
     dest.mkdir(parents=True, exist_ok=True)
     exe = shutil.which("kaggle")
-    cmd = ([exe] if exe else [sys.executable, "-m", "kaggle.cli"]) + ["kernels", "output", kernel, "-p", str(dest)]
+    cmd = ([exe] if exe else [sys.executable, "-m", "kaggle"]) + ["kernels", "output", kernel, "-p", str(dest)]
     log(f"[kaggle] fetching the previous output of {kernel} ...")
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, env=api_env())
     text = (r.stdout + r.stderr).strip()
     if r.returncode != 0:
         if "404" in text or "not found" in text.lower():
@@ -177,6 +183,20 @@ def fetch_previous_output(kernel: str, dest: Path, log=print) -> Optional[bool]:
             return True
         raise RuntimeError(f"could not fetch the previous output of {kernel}: {text[-500:]}")
     return True
+
+
+def api_env() -> dict:
+    """Environment for the kaggle CLI.
+
+    Inside a notebook the client (kagglesdk) first takes the notebook's own runtime token
+    (``KAGGLE_API_V1_TOKEN``, because ``KAGGLE_KERNEL_RUN_TYPE`` is set), which cannot read
+    notebook outputs; when that token is rejected it gives up without ever trying
+    ``KAGGLE_API_TOKEN``. Hiding the notebook markers makes it use our token.
+    """
+    env = dict(os.environ)
+    for name in ("KAGGLE_KERNEL_RUN_TYPE", "KAGGLE_API_V1_TOKEN"):
+        env.pop(name, None)
+    return env
 
 
 def find_resume_point(roots: list[Path]) -> tuple[Optional[Path], int]:
@@ -204,10 +224,57 @@ def expected_step(roots: list[Path]) -> int:
     return step
 
 
+SMOKE = r"""
+import json, sys
+from sapia.config import build_config
+from sapia.train_jax import train_jax
+data_dir, out_dir = sys.argv[1], sys.argv[2]
+model = dict(n_layer=2, n_head=2, n_kv_head=1, d_model=64, mlp_hidden=128, block_size=64)
+over = dict(model=model, data_dir=data_dir, out_dir=out_dir, backend="tpu-jax", main_block_size=32,
+            tpu_tokens_per_chip=128, target_tokens_per_step=2048, max_tokens=2048 * 6, warmup_tokens=2048,
+            eval_interval=3, eval_tokens=64 * 8, log_interval=1, ckpt_interval=3, ckpt_minutes=0.0,
+            notify_minutes=0.0, wandb=False)
+cfg = build_config(config_path="configs/sapia.yaml", overrides=over)
+a = train_jax(cfg, _allow_cpu=True, _stop_after_steps=4)
+cfg = build_config(config_path="configs/sapia.yaml", overrides=dict(over, resume=out_dir))
+b = train_jax(cfg, _allow_cpu=True)
+print("SMOKE", json.dumps({"first": a["step"], "status": b["status"], "step": b["step"]}))
+"""
+
+
+def smoke_test(data_dir: Path, log=print, out: Optional[Path] = None) -> bool:
+    """A tiny model through the real JAX training code on 8 simulated CPU devices, with the real
+    data: stop after 4 steps, resume, finish (crossing into the anneal phase). Catches version
+    and code problems before a TPU session is spent on them."""
+    out = out or Path("/tmp/sapia-smoke")
+    shutil.rmtree(out, ignore_errors=True)
+    env = dict(os.environ, JAX_PLATFORMS="cpu", XLA_FLAGS="--xla_force_host_platform_device_count=8",
+               PYTHONPATH=os.pathsep.join(filter(None, [str(REPO_ROOT), os.environ.get("PYTHONPATH")])))
+    env.pop("SAPIA_NTFY_TOPIC", None)
+    log("[check] tiny JAX training run on 8 simulated devices (a few minutes) ...")
+    r = subprocess.run([sys.executable, "-c", SMOKE, str(data_dir), str(out)], cwd=REPO_ROOT, env=env,
+                       capture_output=True, text=True)
+    line = next((x for x in r.stdout.splitlines() if x.startswith("SMOKE ")), None)
+    if r.returncode != 0 or line is None:
+        log("[check] FAILED: the JAX training code does not run here:\n" + (r.stdout + r.stderr)[-4000:])
+        return False
+    res = json.loads(line[6:])
+    ok = res == {"first": 4, "status": "complete", "step": 6}
+    log(f"[check] {'OK' if ok else 'FAILED'}: tiny run stopped at step {res['first']}, resumed and ended "
+        f"{res['status']} at step {res['step']}")
+    return ok
+
+
 def run_session(hours: float, backend: str = "tpu-jax", kernel: str = KERNEL, fresh: bool = False,
-                extra: Optional[list[str]] = None, log=print) -> int:
+                extra: Optional[list[str]] = None, log=print, check: bool = False) -> int:
+    """One training session; with ``check`` everything except the training (for a CPU notebook)."""
     load_secrets(log)
-    ensure_packages(backend, log)
+    if check:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "kaggle"], check=True)
+        if importlib.util.find_spec("jax") is None:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "jax"], check=True)
+    else:
+        ensure_packages(backend, log)
     data_dir = Path("/tmp/sapia-mix")
     merge_mixes(find_mixes(INPUT_ROOT), data_dir, log=log)
     out_dir = WORK_ROOT / "run"
@@ -242,6 +309,11 @@ def run_session(hours: float, backend: str = "tpu-jax", kernel: str = KERNEL, fr
                 shutil.copy2(src, out_dir / name)
     else:
         log("[kaggle] no earlier checkpoint: starting a new run at step 0")
+    if check:
+        ok = smoke_test(data_dir, log)
+        log("[check] ALL GOOD: the TPU session will start as described above." if ok
+            else "[check] NOT READY: fix the problem above before spending a TPU session.")
+        return 0 if ok else 1
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / POINTER).write_text(json.dumps({"resumed_step": step, "resumed_from": str(ckpt_dir or "")}),
                                    encoding="utf-8")
@@ -260,6 +332,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     t.add_argument("--backend", default="tpu-jax", choices=("tpu-jax", "tpu"))
     t.add_argument("--kernel", default=KERNEL, help="this notebook as user/slug (its last output has the checkpoint)")
     t.add_argument("--fresh", action="store_true", help="allow a new run when no checkpoint can be looked up")
+    c = sub.add_parser("check", help="everything a training session does except training (run on a CPU notebook)")
+    c.add_argument("--kernel", default=KERNEL)
+    c.add_argument("--fresh", action="store_true")
     m = sub.add_parser("merge", help="join the attached sapia-mix outputs into one data directory")
     m.add_argument("--out", default="/tmp/sapia-mix")
     m.add_argument("--root", default=str(INPUT_ROOT))
@@ -268,6 +343,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     args, extra = p.parse_known_args(argv)
     if args.cmd == "train":
         return run_session(args.hours, args.backend, args.kernel, args.fresh, extra)
+    if args.cmd == "check":
+        return run_session(0.0, "tpu-jax", args.kernel, args.fresh, extra, check=True)
     if extra:
         p.error(f"unrecognized arguments: {' '.join(extra)}")
     if args.cmd == "merge":
