@@ -108,7 +108,7 @@ Create a notebook `sapia-check`, **Accelerator: None**, **Internet: On**, the sa
 datasets and the same secrets ticked, and run this cell interactively (just Run, no commit):
 
 ```python
-!git clone -q -b design/architecture https://github.com/nickvankemenade-ai/Sapia.git /tmp/Sapia
+!rm -rf /tmp/Sapia && git clone -q -b design/architecture https://github.com/nickvankemenade-ai/Sapia.git /tmp/Sapia
 !cd /tmp/Sapia && python -m sapia.kaggle check
 ```
 
