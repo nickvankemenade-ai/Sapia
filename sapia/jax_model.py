@@ -239,8 +239,14 @@ def apply_rope(x, cos, sin):
     return jnp.concatenate([x1 * c - x2 * s, x1 * s + x2 * c], axis=-1)
 
 
+@jax.checkpoint
 def xla_attention(q, k, v):
-    """Causal grouped-query attention, (B, T, H, D) layout, XLA's fused implementation."""
+    """Causal grouped-query attention, (B, T, H, D) layout, XLA's fused implementation.
+
+    Checkpointed: XLA materialises the (B, H, T, T) scores, and saving them for the backward
+    pass costs ~5 GB per device on the 1B preset (28 layers, f32 + bf16 copies), enough to run
+    a v5e out of HBM. Only q, k, v are saved; the scores are recomputed per layer.
+    """
     return jax.nn.dot_product_attention(q, k, v, is_causal=True)
 
 

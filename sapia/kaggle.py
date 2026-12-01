@@ -139,6 +139,60 @@ def load_secrets(log=print) -> list[str]:
     return found
 
 
+# Compiles a tiny Pallas flash-attention call. Pallas refuses a libtpu that is more than a month
+# older than jaxlib, which happens when an image upgrades jax without its matching libtpu.
+_PALLAS_PROBE = """
+import jax, jax.numpy as jnp
+from jax.experimental.pallas.ops.tpu.flash_attention import flash_attention
+q = jnp.zeros((1, 1, 128, 128), jnp.bfloat16)
+jax.jit(lambda a: flash_attention(a, a, a, causal=True)).lower(q).compile()
+"""
+
+
+def _ensure_pallas(pip: list, log=print) -> None:
+    """Make the Pallas flash kernel usable: reinstall the libtpu pinned by this jax version if needed."""
+    def probe() -> tuple[bool, str, bool]:
+        r = subprocess.run([sys.executable, "-c", _PALLAS_PROBE], capture_output=True, text=True)
+        text = r.stdout + r.stderr
+        errors = [ln.strip() for ln in text.splitlines() if "Error" in ln]
+        return r.returncode == 0, (errors[-1] if errors else text.strip()[-300:])[:300], "libtpu version" in text
+
+    ok, why, stale_libtpu = probe()
+    if ok:
+        return
+    if not stale_libtpu:
+        log(f"[kaggle] Pallas flash attention unavailable ({why}); training will use XLA attention")
+        return
+    if os.environ.get("TPU_LIBRARY_PATH"):
+        log(f"[kaggle] note: TPU_LIBRARY_PATH={os.environ['TPU_LIBRARY_PATH']} overrides the pip libtpu")
+    version = subprocess.run([sys.executable, "-c", "import jax; print(jax.__version__)"],
+                             capture_output=True, text=True).stdout.strip()
+    try:
+        from importlib.metadata import version as dist_version
+        old_libtpu = dist_version("libtpu")
+    except Exception:  # noqa: BLE001 - libtpu installed some other way
+        old_libtpu = None
+    log(f"[kaggle] libtpu {old_libtpu or '(not from pip)'} is too old for Pallas with jax {version}; "
+        "installing the matching libtpu ...")
+    r = subprocess.run(pip + [f"jax[tpu]=={version}", "-f",
+                              "https://storage.googleapis.com/jax-releases/libtpu_releases.html"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        log(f"[kaggle] libtpu install failed ({(r.stdout + r.stderr).strip()[-300:]}); using XLA attention")
+        return
+    tpu_ok = subprocess.run([sys.executable, "-c", "import jax; assert jax.devices()[0].platform == 'tpu'"],
+                            capture_output=True).returncode == 0
+    if not tpu_ok:                       # never leave the session worse off than it started
+        log("[kaggle] the new libtpu cannot see the TPU; restoring the previous one, using XLA attention")
+        if old_libtpu:
+            subprocess.run(pip + [f"libtpu=={old_libtpu}", "-f",
+                                  "https://storage.googleapis.com/jax-releases/libtpu_releases.html"], check=True)
+        return
+    ok, why, _ = probe()
+    log("[kaggle] Pallas flash attention works now" if ok
+        else f"[kaggle] Pallas still unavailable ({why}); training will use XLA attention")
+
+
 def ensure_packages(backend: str, log=print) -> None:
     """Install what this image lacks. The TPU check runs in a child process so it frees the TPU again."""
     pip = [sys.executable, "-m", "pip", "install", "-q"]
@@ -149,6 +203,7 @@ def ensure_packages(backend: str, log=print) -> None:
             log("[kaggle] installing jax[tpu] ...")
             subprocess.run(pip + ["-U", "jax[tpu]", "-f",
                                   "https://storage.googleapis.com/jax-releases/libtpu_releases.html"], check=True)
+        _ensure_pallas(pip, log)
     elif backend == "tpu" and importlib.util.find_spec("torch_xla") is None:
         log("[kaggle] installing torch_xla ...")
         subprocess.run(pip + ["torch~=2.6.0", "torch_xla[tpu]~=2.6.0", "-f",

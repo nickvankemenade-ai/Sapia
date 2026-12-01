@@ -292,9 +292,9 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
         """bf16 copies of the matrices that go through the MXU (as PyTorch autocast); the rest stays f32."""
         return {k: (v.astype(dtype) if k in jm.HIDDEN else v) for k, v in p.items()}
 
-    def build(attn_global, attn_local):
+    def build(attn_global, attn_local, remat):
         def loss_with(attn):
-            return lambda p, toks: jm.forward_loss(p, toks, mc, attn, dtype, cfg.tpu_remat)
+            return lambda p, toks: jm.forward_loss(p, toks, mc, attn, dtype, remat)
 
         loss_global = loss_with(attn_global)
         grad_global = jax.value_and_grad(loss_global, has_aux=True)
@@ -360,9 +360,16 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
         eval_fn = jax.jit(lambda p, toks: loss_global(p, toks)[1], in_shardings=(p_sh, eval_sh), out_shardings=rep)
         return step_fn, eval_fn
 
-    attn_global, attn_local, flash_on = _make_attention(jax, jnp, cfg.tpu_flash, mesh, on_tpu, log)
-    step_fn, eval_fn = build(attn_global, attn_local)
+    flash_global, flash_local, flash_on = _make_attention(jax, jnp, cfg.tpu_flash, mesh, on_tpu, log)
+    remat = cfg.tpu_remat
     compiled: dict = {}                                    # batch shape -> compiled step
+
+    def rebuild():
+        attn = (flash_global, flash_local) if flash_on else (jm.xla_attention, jm.xla_attention)
+        compiled.clear()
+        return build(*attn, remat)
+
+    step_fn, eval_fn = rebuild()
 
     horizon = cfg.max_tokens
     switch = anneal_start(cfg, horizon) if "anneal" in phases else horizon
@@ -445,6 +452,106 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
     ce_window, metrics = None, None
     flops_tok = mc.flops_per_token(plan["ctx"][phase])
     next_milestone = (tokens_seen // cfg.notify_every_tokens + 1) * cfg.notify_every_tokens
+    remats = ("none", "dots", "full")
+
+    def is_oom(exc: BaseException) -> bool:
+        text = str(exc)
+        return "RESOURCE_EXHAUSTED" in text or "Ran out of memory" in text or "out of memory" in text.lower()
+
+    def memory_problem(exe) -> Optional[str]:
+        """Why ``exe`` would not fit next to what is already on the devices (None: it fits).
+
+        XLA's plan for the step (temporaries + outputs not aliased to the donated params and
+        optimizer state) must fit in the free HBM with a safety margin, so the first step
+        cannot run out of memory. Only checked where the devices report their memory (TPU).
+        """
+        try:
+            stats = [d.memory_stats() or {} for d in devices]
+            analysis = exe.memory_analysis()
+        except Exception:  # noqa: BLE001 - not reported by this backend
+            return None
+        if not stats or "bytes_limit" not in stats[0] or analysis is None:
+            return None
+        parts = analysis if isinstance(analysis, (list, tuple)) else [analysis]
+        need = max(getattr(a, "temp_size_in_bytes", 0)
+                   + max(0, getattr(a, "output_size_in_bytes", 0) - getattr(a, "alias_size_in_bytes", 0))
+                   for a in parts)
+        limit = min(s["bytes_limit"] for s in stats)
+        in_use = max(s.get("bytes_in_use", 0) for s in stats)
+        margin = max(512 * 2 ** 20, int(0.05 * limit))
+        log(f"memory per device: {fmt_bytes(in_use)} resident + {fmt_bytes(need)} for the step + "
+            f"{fmt_bytes(margin)} margin, of {fmt_bytes(limit)}")
+        if in_use + need + margin > limit:
+            return (f"predicted out of memory: {fmt_bytes(in_use + need)} + {fmt_bytes(margin)} margin "
+                    f"> {fmt_bytes(limit)}")
+        return None
+
+    def step_down(reason: str, oom: bool) -> bool:
+        """Switch to the next safer setting after a failure; False when there is none left."""
+        nonlocal step_fn, eval_fn, flash_on, remat
+        if oom and remat != "full":
+            new = remats[remats.index(remat) + 1]
+            log(f"WARNING: out of device memory with remat {remat} ({reason[:200]}); retrying with remat {new}")
+            remat = new
+        elif flash_on and not oom:
+            log(f"WARNING: flash attention failed to compile ({reason[:300]}); using XLA fused attention")
+            flash_on, remat = False, cfg.tpu_remat
+        else:
+            return False
+        step_fn, eval_fn = rebuild()
+        return True
+
+    def compile_shapes(shapes) -> None:
+        """Compile the step for every batch shape, stepping down until it compiles and fits.
+
+        Flash failing to compile -> XLA attention. Out of HBM, or too close to it -> the next
+        remat level (none -> dots -> full), so a session trains slower rather than not at all.
+        """
+        lr0 = jnp.asarray(0.0, jnp.float32)
+        while True:
+            try:
+                for shape in shapes:
+                    if shape in compiled:
+                        continue
+                    t_c = time.time()
+                    log(f"compiling the training step for batch {shape} (attention {'flash' if flash_on else 'xla'}, "
+                        f"remat {remat}; takes a few minutes on TPU)...")
+                    spec = jax.ShapeDtypeStruct(shape, jnp.int32, sharding=batch_sh)
+                    exe = step_fn.lower(params, opt, spec, lr0).compile()
+                    log(f"compiled in {time.time() - t_c:.0f}s")
+                    problem = memory_problem(exe)
+                    if problem and remat != "full":
+                        raise MemoryError(f"RESOURCE_EXHAUSTED: {problem}")
+                    if problem:
+                        log(f"WARNING: {problem} even with remat full; trying anyway")
+                    compiled[shape] = exe
+                return
+            except Exception as exc:  # noqa: BLE001
+                text = str(exc)
+                if not step_down(text.splitlines()[0] if is_oom(exc) else f"{type(exc).__name__}: {text}",
+                                 is_oom(exc)):
+                    raise
+
+    def run_step(shape, batch, lr):
+        """One optimizer step. Out of memory while running -> a safer setting and the same batch
+        again, as long as the donated params and optimizer state are still intact."""
+        while True:
+            try:
+                return compiled[shape](params, opt, batch, lr)
+            except Exception as exc:  # noqa: BLE001
+                intact = not any(getattr(x, "is_deleted", lambda: False)()
+                                 for x in jax.tree_util.tree_leaves((params, opt)))
+                if not (is_oom(exc) and intact and step_down(str(exc).splitlines()[0], True)):
+                    raise
+                compile_shapes([shape])
+
+    # Compile every phase this session can still reach now, so that a problem with the anneal
+    # shape shows up in the first minutes rather than hours into the session.
+    t_compile = time.time()
+    compile_shapes([(plan["accum"], plan["seqs"][ph], plan["ctx"][ph] + 1) for ph in phases
+                    if not (ph == "main" and phase == "anneal")])
+    window_t0 += time.time() - t_compile
+    log(f"step compiled: attention {'flash' if flash_on else 'xla'}, remat {remat}")
     log(f"training starts at step {step}, {tokens_seen:,} tokens, phase {phase}")
     notify.send(f"JAX TPU training {'resumed' if step else 'started'} at step {step} ({fmt_count(tokens_seen)} tokens).")
 
@@ -474,23 +581,11 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
             lr = jnp.asarray(lr_at(tokens_seen + plan["tokens_per_step"], cfg, horizon), jnp.float32)
             batch = next_step_batch()
             shape = tuple(batch.shape)
-            if shape not in compiled:
+            if shape not in compiled:                      # not expected: all shapes compile up front
                 t_c = time.time()
-                log(f"compiling the training step for batch {shape} (takes a few minutes on TPU)...")
-                try:
-                    compiled[shape] = step_fn.lower(params, opt, batch, lr).compile()
-                except Exception as exc:  # noqa: BLE001
-                    if not flash_on:
-                        raise
-                    log(f"WARNING: flash attention failed to compile ({type(exc).__name__}: {str(exc)[:300]}); "
-                        "using XLA fused attention")
-                    flash_on = False
-                    compiled.clear()
-                    step_fn, eval_fn = build(jm.xla_attention, jm.xla_attention)
-                    compiled[shape] = step_fn.lower(params, opt, batch, lr).compile()
-                log(f"compiled in {time.time() - t_c:.0f}s")
+                compile_shapes([shape])
                 window_t0 += time.time() - t_c
-            params, opt, metrics = compiled[shape](params, opt, batch, lr)
+            params, opt, metrics = run_step(shape, batch, lr)
             step += 1
             steps_run += 1
             tokens_seen += plan["tokens_per_step"]
