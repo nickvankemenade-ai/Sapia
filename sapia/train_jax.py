@@ -65,6 +65,12 @@ PEAK_FLOPS = (("v6", 918e12), ("v5p", 459e12), ("v5 lite", 197e12), ("v5e", 197e
               ("v3", 61.5e12), ("v2", 22.5e12))
 
 
+# Tests only: inject failures the TPU path can hit (see tests/test_jax.py).
+#   "attention": callable(default (global, local, flash_on)) -> replacement triple
+#   "compile":   callable(kind, flash_on, remat, shape) -> may raise; kind is "step" or "eval"
+_TEST_HOOKS: dict = {}
+
+
 def _peak_flops(kind: str) -> Optional[float]:
     kind = kind.lower()
     for key, value in PEAK_FLOPS:
@@ -361,6 +367,8 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
         return step_fn, eval_fn
 
     flash_global, flash_local, flash_on = _make_attention(jax, jnp, cfg.tpu_flash, mesh, on_tpu, log)
+    if "attention" in _TEST_HOOKS:
+        flash_global, flash_local, flash_on = _TEST_HOOKS["attention"]((flash_global, flash_local, flash_on))
     remat = cfg.tpu_remat
     compiled: dict = {}                                    # batch shape -> compiled step
 
@@ -416,26 +424,76 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
             f"[{reason}]")
         return path
 
+    ev = {"exe": None, "xla": False, "off": False}         # compiled eval; fell back to XLA attention; disabled
+
+    def compile_eval() -> None:
+        """Compile the validation loss up front. It must never stop training: if it fails with the
+        training attention it is rebuilt with XLA attention, and if that fails too, evals are skipped."""
+        if not val_sets or ev["exe"] is not None or ev["off"]:
+            return
+        spec = jax.ShapeDtypeStruct((plan["seqs"]["main"], plan["ctx"]["main"] + 1), jnp.int32, sharding=eval_sh)
+        while True:
+            try:
+                fn = eval_fn
+                if ev["xla"] or not flash_on:
+                    fn = jax.jit(lambda p, toks: jm.forward_loss(p, toks, mc, jm.xla_attention, dtype, "full")[1],
+                                 in_shardings=(p_sh, eval_sh), out_shardings=rep)
+                if "compile" in _TEST_HOOKS:
+                    _TEST_HOOKS["compile"]("eval", flash_on and not ev["xla"], remat, spec.shape)
+                ev["exe"] = fn.lower(params, spec).compile()
+                return
+            except Exception as exc:  # noqa: BLE001
+                if flash_on and not ev["xla"]:
+                    log(f"WARNING: validation with flash attention failed to compile ({type(exc).__name__}: "
+                        f"{str(exc)[:200]}); validating with XLA attention")
+                    ev["xla"] = True
+                    continue
+                log(f"WARNING: validation cannot be compiled ({type(exc).__name__}: {str(exc)[:200]}); "
+                    "training continues without evals")
+                ev["off"] = True
+                return
+
     def evaluate() -> tuple[Optional[float], dict]:
-        if not val_sets:
+        if not val_sets or ev["off"]:
             return None, {}
-        per = {}
-        bsz = plan["seqs"]["main"]
-        for name, (share, shards) in val_sets.items():
-            n = (min(shards.n_windows, max(bsz, int(cfg.eval_tokens * share) // shards.block_size)) // bsz) * bsz
-            if n == 0:
-                continue
-            total = 0.0
-            for start in range(0, n, bsz):
-                toks = jax.device_put(shards.batch(np.arange(start, start + bsz)).astype(np.int32), eval_sh)
-                total = total + eval_fn(params, toks)
-            per[name] = float(total) / (n // bsz)
+        try:
+            compile_eval()
+            if ev["exe"] is None:
+                return None, {}
+            per = {}
+            bsz = plan["seqs"]["main"]
+            for name, (share, shards) in val_sets.items():
+                n = (min(shards.n_windows, max(bsz, int(cfg.eval_tokens * share) // shards.block_size)) // bsz) * bsz
+                if n == 0:
+                    continue
+                total = 0.0
+                for start in range(0, n, bsz):
+                    toks = jax.device_put(shards.batch(np.arange(start, start + bsz)).astype(np.int32), eval_sh)
+                    total = total + ev["exe"](params, toks)
+                per[name] = float(total) / (n // bsz)
+        except Exception as exc:  # noqa: BLE001 - an eval must never end the session
+            log(f"WARNING: validation failed ({type(exc).__name__}: {str(exc)[:200]}); evals are off for this session")
+            ev["off"] = True
+            return None, {}
         shares = {n: val_sets[n][0] for n in per}
         return (sum(per[n] * shares[n] for n in per) / max(1e-12, sum(shares.values())) if per else None), per
 
+    split = 1                                              # micro-batches split this many times (memory)
+
+    def factor(ph: str) -> int:
+        f = split
+        while f > 1 and plan["seqs"][ph] % (f * n_dev):
+            f //= 2
+        return f
+
+    def shape_for(ph: str) -> tuple:
+        f = factor(ph)
+        return (plan["accum"] * f, plan["seqs"][ph] // f, plan["ctx"][ph] + 1)
+
     def next_step_batch():
-        rows = [loader.next_batch()[0] for _ in range(plan["accum"])]
-        return jax.device_put(np.stack(rows).astype(np.int32), batch_sh)
+        """The step's rows, in the same order for any split: the same data, the same mean gradient."""
+        rows = np.stack([loader.next_batch()[0] for _ in range(plan["accum"])]).astype(np.int32)
+        return jax.device_put(rows.reshape(shape_for(phase)), batch_sh)
 
     # ---- stop handling
     stop = {"requested": False}
@@ -486,72 +544,90 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
                     f"> {fmt_bytes(limit)}")
         return None
 
-    def step_down(reason: str, oom: bool) -> bool:
-        """Switch to the next safer setting after a failure; False when there is none left."""
-        nonlocal step_fn, eval_fn, flash_on, remat
+    def can_split(ph: str) -> bool:
+        return plan["seqs"][ph] % (factor(ph) * 2 * n_dev) == 0
+
+    def step_down(reason: str, oom: bool, ph: str) -> bool:
+        """Switch to the next safer setting after a failure; False when there is none left.
+
+        Out of memory: remat none -> dots -> full, then smaller micro-batches (more of them, so
+        the step trains on exactly the same tokens). Anything else while flash is on: XLA attention.
+        """
+        nonlocal step_fn, eval_fn, flash_on, remat, split
         if oom and remat != "full":
             new = remats[remats.index(remat) + 1]
             log(f"WARNING: out of device memory with remat {remat} ({reason[:200]}); retrying with remat {new}")
             remat = new
+        elif oom and can_split(ph):
+            split *= 2
+            log(f"WARNING: out of device memory with remat full ({reason[:200]}); retrying with micro-batches "
+                f"{factor(ph)}x smaller")
         elif flash_on and not oom:
             log(f"WARNING: flash attention failed to compile ({reason[:300]}); using XLA fused attention")
             flash_on, remat = False, cfg.tpu_remat
         else:
             return False
         step_fn, eval_fn = rebuild()
+        ev["exe"] = None
         return True
 
-    def compile_shapes(shapes) -> None:
-        """Compile the step for every batch shape, stepping down until it compiles and fits.
-
-        Flash failing to compile -> XLA attention. Out of HBM, or too close to it -> the next
-        remat level (none -> dots -> full), so a session trains slower rather than not at all.
-        """
+    def compile_phases(phs) -> None:
+        """Compile the step for every phase's batch shape, stepping down until it compiles and fits,
+        so a session trains slower rather than not at all."""
         lr0 = jnp.asarray(0.0, jnp.float32)
         while True:
+            ph = phs[0]
             try:
-                for shape in shapes:
+                for ph in phs:
+                    shape = shape_for(ph)
                     if shape in compiled:
                         continue
                     t_c = time.time()
                     log(f"compiling the training step for batch {shape} (attention {'flash' if flash_on else 'xla'}, "
                         f"remat {remat}; takes a few minutes on TPU)...")
+                    if "compile" in _TEST_HOOKS:
+                        _TEST_HOOKS["compile"]("step", flash_on, remat, shape)
                     spec = jax.ShapeDtypeStruct(shape, jnp.int32, sharding=batch_sh)
                     exe = step_fn.lower(params, opt, spec, lr0).compile()
                     log(f"compiled in {time.time() - t_c:.0f}s")
                     problem = memory_problem(exe)
-                    if problem and remat != "full":
+                    if problem and (remat != "full" or can_split(ph)):
                         raise MemoryError(f"RESOURCE_EXHAUSTED: {problem}")
                     if problem:
-                        log(f"WARNING: {problem} even with remat full; trying anyway")
+                        log(f"WARNING: {problem} with every memory saving on; trying anyway")
                     compiled[shape] = exe
                 return
             except Exception as exc:  # noqa: BLE001
                 text = str(exc)
-                if not step_down(text.splitlines()[0] if is_oom(exc) else f"{type(exc).__name__}: {text}",
-                                 is_oom(exc)):
+                if not step_down(text.splitlines()[0] if is_oom(exc) and text else f"{type(exc).__name__}: {text}",
+                                 is_oom(exc), ph):
                     raise
 
-    def run_step(shape, batch, lr):
-        """One optimizer step. Out of memory while running -> a safer setting and the same batch
+    def run_step(batch, lr):
+        """One optimizer step. Out of memory while running -> a safer setting and the same rows
         again, as long as the donated params and optimizer state are still intact."""
         while True:
             try:
-                return compiled[shape](params, opt, batch, lr)
+                return compiled[tuple(batch.shape)](params, opt, batch, lr)
             except Exception as exc:  # noqa: BLE001
                 intact = not any(getattr(x, "is_deleted", lambda: False)()
                                  for x in jax.tree_util.tree_leaves((params, opt)))
-                if not (is_oom(exc) and intact and step_down(str(exc).splitlines()[0], True)):
+                if not (is_oom(exc) and intact and step_down(str(exc).splitlines()[0], True, phase)):
                     raise
-                compile_shapes([shape])
+                compile_phases([phase])
+                batch = jax.device_put(np.asarray(jax.device_get(batch)).reshape(shape_for(phase)), batch_sh)
 
     # Compile every phase this session can still reach now, so that a problem with the anneal
     # shape shows up in the first minutes rather than hours into the session.
     t_compile = time.time()
-    compile_shapes([(plan["accum"], plan["seqs"][ph], plan["ctx"][ph] + 1) for ph in phases
-                    if not (ph == "main" and phase == "anneal")])
+    compile_phases([ph for ph in phases if not (ph == "main" and phase == "anneal")])
+    if not bench:
+        compile_eval()
     window_t0 += time.time() - t_compile
-    log(f"step compiled: attention {'flash' if flash_on else 'xla'}, remat {remat}")
+    log(f"step compiled: attention {'flash' if flash_on else 'xla'}, remat {remat}"
+        + (f", micro-batches split {split}x" if split > 1 else "")
+        + ("" if bench or not val_sets else ", validation " + ("off" if ev["off"] else "xla attention" if
+                                                               (ev["xla"] or not flash_on) else "flash attention")))
     log(f"training starts at step {step}, {tokens_seen:,} tokens, phase {phase}")
     notify.send(f"JAX TPU training {'resumed' if step else 'started'} at step {step} ({fmt_count(tokens_seen)} tokens).")
 
@@ -580,12 +656,12 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
 
             lr = jnp.asarray(lr_at(tokens_seen + plan["tokens_per_step"], cfg, horizon), jnp.float32)
             batch = next_step_batch()
-            shape = tuple(batch.shape)
-            if shape not in compiled:                      # not expected: all shapes compile up front
+            if tuple(batch.shape) not in compiled:         # not expected: all shapes compile up front
                 t_c = time.time()
-                compile_shapes([shape])
+                compile_phases([phase])
+                batch = jax.device_put(np.asarray(jax.device_get(batch)).reshape(shape_for(phase)), batch_sh)
                 window_t0 += time.time() - t_c
-            params, opt, metrics = run_step(shape, batch, lr)
+            params, opt, metrics = run_step(batch, lr)
             step += 1
             steps_run += 1
             tokens_seen += plan["tokens_per_step"]

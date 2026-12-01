@@ -262,3 +262,45 @@ def test_kaggle_smoke_test_runs_the_real_jax_code(tmp_path):
     merge_mixes(find_mixes(tmp_path / "input"), tmp_path / "mix", log=lambda s: None)
     lines = []
     assert kg.smoke_test(tmp_path / "mix", log=lines.append, out=tmp_path / "smoke"), "\n".join(lines)
+
+
+def test_kaggle_restarts_a_crashed_training_safer(kaggle_env, monkeypatch):
+    kg, inputs, work, prev, calls = kaggle_env
+    monkeypatch.setattr(kg, "fetch_previous_output", lambda k, dest, log=print: True)
+    quiet = lambda s: None
+
+    def with_codes(*codes):
+        it = iter(codes)
+        calls.clear()
+        monkeypatch.setattr(kg.subprocess, "run",
+                            lambda cmd, **kw: calls.append(cmd) or type("R", (), {"returncode": next(it)})())
+
+    with_codes(1, -6, 0)                       # crash, libtpu abort, then fine
+    assert kg.run_session(8.0, log=quiet) == 0 and len(calls) == 3
+    assert "--tpu_xla_flags" not in calls[0]
+    assert calls[1][-2:] == ["--tpu_xla_flags", "false"]
+    assert calls[2][calls[2].index("--tpu_flash") + 1] == "false" and "full" in calls[2]
+    assert float(calls[2][calls[2].index("--max_hours") + 1]) <= 8.0
+    with_codes(3)                              # time limit reached: a normal end
+    assert kg.run_session(8.0, log=quiet) == 0 and len(calls) == 1
+    with_codes(2)                              # bad config / non-finite loss: restarting would not help
+    assert kg.run_session(8.0, log=quiet) == 2 and len(calls) == 1
+    monkeypatch.setattr(kg, "MIN_RETRY_HOURS", 100.0)
+    with_codes(1, 0)                           # too little time left to restart
+    assert kg.run_session(8.0, log=quiet) == 1 and len(calls) == 1
+
+
+def test_kaggle_restart_resumes_from_the_newest_checkpoint(kaggle_env, monkeypatch):
+    kg, inputs, work, prev, calls = kaggle_env
+    monkeypatch.setattr(kg, "fetch_previous_output", lambda k, dest, log=print: _fake_ckpt(dest / "run", 900) or True)
+    codes = iter([1, 0])
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        if len(calls) == 1:
+            _fake_ckpt(work / "run", 1200)     # the crashed attempt saved a checkpoint first
+        return type("R", (), {"returncode": next(codes)})()
+    monkeypatch.setattr(kg.subprocess, "run", run)
+    assert kg.run_session(8.0, log=lambda s: None) == 0
+    assert calls[0][calls[0].index("--resume") + 1] == str(prev / "run" / "checkpoints")
+    assert calls[1][calls[1].index("--resume") + 1] == str(work / "run" / "checkpoints")

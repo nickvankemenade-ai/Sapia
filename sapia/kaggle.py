@@ -28,6 +28,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -186,16 +187,36 @@ def _ensure_pallas(pip: list, log=print) -> None:
         log("[kaggle] the new libtpu cannot see the TPU; restoring the previous one, using XLA attention")
         if old_libtpu:
             subprocess.run(pip + [f"libtpu=={old_libtpu}", "-f",
-                                  "https://storage.googleapis.com/jax-releases/libtpu_releases.html"], check=True)
+                                  "https://storage.googleapis.com/jax-releases/libtpu_releases.html"])
         return
     ok, why, _ = probe()
     log("[kaggle] Pallas flash attention works now" if ok
         else f"[kaggle] Pallas still unavailable ({why}); training will use XLA attention")
 
 
-def ensure_packages(backend: str, log=print) -> None:
-    """Install what this image lacks. The TPU check runs in a child process so it frees the TPU again."""
+_TPU_PROBE = "import jax; assert jax.devices()[0].platform == 'tpu'"
+
+
+def _tpu_flags_ok(log=print) -> bool:
+    """Does libtpu start with Sapia's performance flags? (An unknown flag makes it abort.)"""
+    from .train_jax import TPU_PERF_FLAGS
+
+    env = dict(os.environ, LIBTPU_INIT_ARGS=(os.environ.get("LIBTPU_INIT_ARGS", "") + " " + TPU_PERF_FLAGS).strip())
+    try:
+        with_flags = subprocess.run([sys.executable, "-c", _TPU_PROBE], env=env, capture_output=True,
+                                    timeout=900).returncode == 0
+    except subprocess.TimeoutExpired:
+        with_flags = False
+    if not with_flags:
+        log("[kaggle] libtpu does not start with the TPU performance flags; training without them")
+    return with_flags
+
+
+def ensure_packages(backend: str, log=print) -> list[str]:
+    """Install what this image lacks; returns training options the TPU needs (e.g. no perf flags).
+    Each TPU check runs in a child process, so it frees the TPU again."""
     pip = [sys.executable, "-m", "pip", "install", "-q"]
+    options: list[str] = []
     if backend == "tpu-jax":
         probe = subprocess.run([sys.executable, "-c", "import jax; assert jax.devices()[0].platform == 'tpu'"],
                                capture_output=True)
@@ -204,6 +225,8 @@ def ensure_packages(backend: str, log=print) -> None:
             subprocess.run(pip + ["-U", "jax[tpu]", "-f",
                                   "https://storage.googleapis.com/jax-releases/libtpu_releases.html"], check=True)
         _ensure_pallas(pip, log)
+        if not _tpu_flags_ok(log):
+            options += ["--tpu_xla_flags", "false"]
     elif backend == "tpu" and importlib.util.find_spec("torch_xla") is None:
         log("[kaggle] installing torch_xla ...")
         subprocess.run(pip + ["torch~=2.6.0", "torch_xla[tpu]~=2.6.0", "-f",
@@ -216,6 +239,7 @@ def ensure_packages(backend: str, log=print) -> None:
     for module, package in (("yaml", "pyyaml"), ("tokenizers", "tokenizers"), ("kaggle", "kaggle")):
         if importlib.util.find_spec(module) is None:
             subprocess.run(pip + [package], check=True)
+    return options
 
 
 def fetch_previous_output(kernel: str, dest: Path, log=print) -> Optional[bool]:
@@ -328,8 +352,9 @@ def run_session(hours: float, backend: str = "tpu-jax", kernel: str = KERNEL, fr
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "kaggle"], check=True)
         if importlib.util.find_spec("jax") is None:
             subprocess.run([sys.executable, "-m", "pip", "install", "-q", "jax"], check=True)
-    else:
-        ensure_packages(backend, log)
+    needed: list[str] = []
+    if not check:
+        needed = ensure_packages(backend, log) or []
     data_dir = Path("/tmp/sapia-mix")
     merge_mixes(find_mixes(INPUT_ROOT), data_dir, log=log)
     out_dir = WORK_ROOT / "run"
@@ -372,11 +397,48 @@ def run_session(hours: float, backend: str = "tpu-jax", kernel: str = KERNEL, fr
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / POINTER).write_text(json.dumps({"resumed_step": step, "resumed_from": str(ckpt_dir or "")}),
                                    encoding="utf-8")
-    cmd = [sys.executable, "-m", "sapia.train", "--backend", backend, *TRAIN_ARGS, "--data_dir", str(data_dir),
-           "--out_dir", str(out_dir), "--resume", str(ckpt_dir) if ckpt_dir else "auto", "--max_hours", str(hours),
-           *(extra or [])]
-    log("[kaggle] " + " ".join(cmd))
-    return subprocess.run(cmd, cwd=REPO_ROOT).returncode
+    return supervise(hours, backend, data_dir, out_dir, roots, ckpt_dir, [*needed, *(extra or [])], log)
+
+
+# Restarts after a crash, each safer than the one before. The training code already steps down
+# by itself (flash -> XLA attention, remat, smaller micro-batches); these cover what it cannot.
+RETRY_OPTIONS = (["--tpu_xla_flags", "false"],
+                 ["--tpu_xla_flags", "false", "--tpu_flash", "false", "--tpu_remat", "full"])
+MIN_RETRY_HOURS = 0.5
+
+
+def supervise(hours: float, backend: str, data_dir: Path, out_dir: Path, roots: list[Path],
+              ckpt_dir: Optional[Path], options: list[str], log=print) -> int:
+    """Run training; if the process crashes (not a normal stop), resume it from the newest
+    checkpoint with safer settings while enough of the session is left."""
+    from .notify import Notifier
+
+    notify = Notifier(None, run="kaggle", log=log)
+    attempts = [[], *RETRY_OPTIONS]
+    code = 1
+    t0 = time.time()                 # training time starts here (setup is not counted, as before)
+    for i, safer in enumerate(attempts):
+        left = hours - (time.time() - t0) / 3600
+        if i and left < MIN_RETRY_HOURS:
+            log(f"[kaggle] only {left:.2f} h left: not restarting")
+            break
+        if i:
+            ckpt_dir = find_resume_point(roots)[0] or ckpt_dir
+        cmd = [sys.executable, "-m", "sapia.train", "--backend", backend, *TRAIN_ARGS, "--data_dir", str(data_dir),
+               "--out_dir", str(out_dir), "--resume", str(ckpt_dir) if ckpt_dir else "auto",
+               "--max_hours", str(hours) if i == 0 else f"{max(0.1, left):.3f}", *options, *safer]
+        log("[kaggle] " + " ".join(cmd))
+        code = subprocess.run(cmd, cwd=REPO_ROOT).returncode
+        if code in (0, 3):           # complete, or a normal stop (time limit / stop signal): checkpoint saved
+            return 0
+        if code == 2:                # config/data problem or non-finite loss: a restart would do the same
+            return code
+        if i + 1 < len(attempts):
+            msg = (f"training process failed (exit code {code}); restarting from the newest checkpoint with "
+                   f"{' '.join(attempts[i + 1])}")
+            log(f"[kaggle] {msg}")
+            notify.send(msg, priority="high")
+    return code
 
 
 def main(argv: Optional[list[str]] = None) -> int:

@@ -164,9 +164,18 @@ What to look for in a session's log:
 - `checkpoint saved: ... verified`.
 - The first steps are slow while XLA compiles (minutes); that happens again once at the switch to
   the anneal phase (longer sequences).
-- Out of TPU memory ("RESOURCE_EXHAUSTED"): add `--tpu_remat dots`, then `--tpu_remat full`,
-  then `--tpu_sharding fsdp`.
-- If libtpu refuses to start because of an unknown flag, add `--tpu_xla_flags false`.
+- `step compiled: attention ..., remat ...`: the settings it settled on (see below).
+
+A session protects itself; none of these need a new queue:
+- Before training, it installs the libtpu that matches JAX if Pallas refuses the old one, and
+  drops the TPU performance flags if that libtpu does not accept them.
+- Every phase's step (and the validation) is compiled before the first step, so problems
+  show up in the first minutes, not hours in. Flash attention failing to compile -> XLA
+  attention. Out of TPU memory, or predicted to be -> remat dots, then full, then smaller
+  micro-batches (the same tokens per step). Validation that cannot compile is skipped, never fatal.
+- If the training process still crashes, the session restarts it from the newest checkpoint
+  with safer settings (no perf flags; then also no flash, remat full), while 30+ minutes remain.
+  Your phone gets a message when that happens.
 
 ## Notes
 

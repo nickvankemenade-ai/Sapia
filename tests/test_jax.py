@@ -220,3 +220,47 @@ def test_param_sharding_rule():
     assert _param_spec("tok_emb", (49152, 1792), 8) == P("fsdp", None)
     assert _param_spec("norm_f", (1792,), 8) == P()
     assert _param_spec("tok_emb", (49152, 1792), 1) == P()
+
+
+def test_jax_steps_down_instead_of_crashing(cfg_for, tmp_path, monkeypatch):
+    """The failures seen on Kaggle, injected at compile time: Pallas refusing the libtpu, then
+    out of HBM at every remat level. Training must step down (XLA attention, remat dots, full,
+    smaller micro-batches), finish, and train on exactly the same data as a plain run."""
+    from sapia import train_jax as tj
+
+    plain = train_jax(cfg_for("plain", optimizer="adamw"), _allow_cpu=True)
+    hooks, seen = {}, []
+    monkeypatch.setattr(tj, "_TEST_HOOKS", hooks)
+    hooks["attention"] = lambda triple: (triple[0], triple[1], True)          # pretend flash is on
+
+    def compile_hook(kind, flash, remat, shape):
+        seen.append((kind, flash, remat, shape))
+        if flash:
+            raise RuntimeError("Pallas TPU requires a libtpu version that's at most a month old")
+        if kind == "step" and (remat != "full" or shape[1] == 4):
+            raise RuntimeError("RESOURCE_EXHAUSTED: XLA:TPU compile permanent error. Ran out of memory in memory "
+                               "space hbm.")
+    hooks["compile"] = compile_hook
+    out = train_jax(cfg_for("fallback", optimizer="adamw"), _allow_cpu=True)
+    assert out["status"] == "complete" and out["step"] == plain["step"] == 12
+    log = (tmp_path / "fallback" / "train.log").read_text(encoding="utf-8")
+    for text in ("using XLA fused attention", "retrying with remat dots", "retrying with remat full",
+                 "micro-batches 2x smaller", "micro-batches split 2x", "validation xla attention"):
+        assert text in log, text
+    a = load_latest_checkpoint(tmp_path / "plain" / "checkpoints")[0]
+    b = load_latest_checkpoint(tmp_path / "fallback" / "checkpoints")[0]
+    assert a["loader_states"] == b["loader_states"] and a["tokens_seen"] == b["tokens_seen"]
+    for key in a["model"]:                       # AdamW: no bf16 Newton-Schulz to amplify summation order
+        assert torch.allclose(a["model"][key], b["model"][key], atol=1e-5), key
+
+
+def test_jax_eval_failure_never_ends_training(cfg_for, tmp_path, monkeypatch):
+    from sapia import train_jax as tj
+
+    def compile_hook(kind, flash, remat, shape):
+        if kind == "eval":
+            raise RuntimeError("some compiler error")
+    monkeypatch.setattr(tj, "_TEST_HOOKS", {"compile": compile_hook})
+    out = train_jax(cfg_for("noeval"), _allow_cpu=True)
+    assert out["status"] == "complete" and out["step"] == 12
+    assert "training continues without evals" in (tmp_path / "noeval" / "train.log").read_text(encoding="utf-8")
