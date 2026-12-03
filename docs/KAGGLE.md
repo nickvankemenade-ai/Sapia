@@ -115,8 +115,16 @@ datasets and the same secrets ticked, and run this cell interactively (just Run,
 It does everything the TPU session does except training: reads the secrets, downloads
 `sapia-train`'s last output with the API, joins the data, decides where training would resume,
 and runs a tiny model through the real JAX training code (8 simulated devices, real data, stop
-and resume, into the anneal phase). Queue the TPU session only after it ends with
-`[check] ALL GOOD`.
+and resume, into the anneal phase). If there is a checkpoint, it then runs the session's exact
+training command with `--dry_run true`: it verifies and loads the real checkpoint, shards it over
+8 simulated devices, restores the data position, and scores the next batch with the resumed
+weights (close to the last logged loss = the trained weights; ~10.8 = untrained). That part takes
+~5-15 minutes and ~20 GB of RAM. Queue the TPU session only after it ends with `[check] ALL GOOD`.
+
+If the newest `sapia-train` version failed before saving (so its output has no checkpoint), the
+session cannot see the progress in the versions before it. Open the last good version → **Output**
+→ **New Dataset** (e.g. `sapia-ckpt-1`), attach that dataset to both notebooks and run the check:
+it must say `resuming from /kaggle/input/sapia-ckpt-1/... (step N)`, not `starting a new run`.
 
 What `python -m sapia.kaggle train` does: reads the secrets, installs what the TPU image lacks,
 joins the attached data, downloads this notebook's last output, resumes from the newest

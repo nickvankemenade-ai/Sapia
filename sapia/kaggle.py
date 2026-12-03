@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -391,6 +392,9 @@ def run_session(hours: float, backend: str = "tpu-jax", kernel: str = KERNEL, fr
         log("[kaggle] no earlier checkpoint: starting a new run at step 0")
     if check:
         ok = smoke_test(data_dir, log)
+        if ok and ckpt_dir is not None:         # the session's exact command, as a dry run
+            ok = resume_test(train_command(backend, data_dir, Path("/tmp/sapia-resume-check"), ckpt_dir, "8.0",
+                                           list(extra or [])), step, ckpt_dir, Path("/tmp/sapia-resume-check"), log)
         log("[check] ALL GOOD: the TPU session will start as described above." if ok
             else "[check] NOT READY: fix the problem above before spending a TPU session.")
         return 0 if ok else 1
@@ -405,6 +409,65 @@ def run_session(hours: float, backend: str = "tpu-jax", kernel: str = KERNEL, fr
 RETRY_OPTIONS = (["--tpu_xla_flags", "false"],
                  ["--tpu_xla_flags", "false", "--tpu_flash", "false", "--tpu_remat", "full"])
 MIN_RETRY_HOURS = 0.5
+
+
+def train_command(backend: str, data_dir: Path, out_dir: Path, ckpt_dir: Optional[Path], hours: str,
+                  options: list[str]) -> list[str]:
+    """The training command of a session (the check runs the very same one with --dry_run)."""
+    return [sys.executable, "-m", "sapia.train", "--backend", backend, *TRAIN_ARGS, "--data_dir", str(data_dir),
+            "--out_dir", str(out_dir), "--resume", str(ckpt_dir) if ckpt_dir else "auto", "--max_hours", hours,
+            *options]
+
+
+def last_logged_loss(run_dir: Path, step: int) -> Optional[float]:
+    """The last training loss in ``run_dir/metrics.jsonl`` at or before ``step``."""
+    loss = None
+    try:
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("kind") == "train" and r.get("step", 0) <= step and r.get("loss") is not None:
+                loss = float(r["loss"])
+    except OSError:
+        pass
+    return loss
+
+
+def resume_test(cmd: list[str], step: int, ckpt_dir: Path, out: Path, log=print) -> bool:
+    """Run the session's own training command with --dry_run on CPU (8 simulated devices, like
+    the TPU's 8 chips): it verifies and loads the real checkpoint, converts and shards weights
+    and optimizer state, restores the data position, reads the next batch and scores it with
+    the resumed weights. Trains and saves nothing."""
+    shutil.rmtree(out, ignore_errors=True)
+    env = dict(os.environ, JAX_PLATFORMS="cpu", XLA_FLAGS="--xla_force_host_platform_device_count=8")
+    env.pop("SAPIA_NTFY_TOPIC", None)
+    cmd = [*cmd, "--dry_run", "true"]
+    log("[check] resuming the real checkpoint with the training command (CPU, 8 simulated devices; ~5-15 min):")
+    log("[check] " + " ".join(cmd))
+    code = subprocess.run(cmd, cwd=REPO_ROOT, env=env).returncode
+    try:
+        res = json.loads((out / "dry_run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        res = None
+    if code != 0 or res is None:
+        log(f"[check] FAILED: resuming the checkpoint failed (exit code {code}); see the lines above")
+        return False
+    logged = last_logged_loss(ckpt_dir.parent, step)
+    problems = []
+    if res["step"] != step:
+        problems.append(f"resumed at step {res['step']}, expected {step}")
+    if not math.isfinite(res["loss"]):
+        problems.append("the resumed weights give a non-finite loss")
+    elif logged is not None and res["loss"] > logged + 1.5:
+        problems.append(f"loss {res['loss']:.3f} is far above the logged {logged:.3f}: these are not the trained weights")
+    log(f"[check] {'FAILED' if problems else 'OK'}: resumed at step {res['step']:,} ({res['tokens_seen']:,} tokens, "
+        f"phase {res['phase']}); loss of the resumed weights on the next batch {res['loss']:.3f}"
+        + (f" (last logged training loss {logged:.3f}; untrained would be ~{math.log(res['vocab_size']):.1f})"
+           if logged is not None else "")
+        + "".join(f"\n[check]   {x}" for x in problems))
+    return not problems
 
 
 def supervise(hours: float, backend: str, data_dir: Path, out_dir: Path, roots: list[Path],
@@ -424,9 +487,8 @@ def supervise(hours: float, backend: str, data_dir: Path, out_dir: Path, roots: 
             break
         if i:
             ckpt_dir = find_resume_point(roots)[0] or ckpt_dir
-        cmd = [sys.executable, "-m", "sapia.train", "--backend", backend, *TRAIN_ARGS, "--data_dir", str(data_dir),
-               "--out_dir", str(out_dir), "--resume", str(ckpt_dir) if ckpt_dir else "auto",
-               "--max_hours", str(hours) if i == 0 else f"{max(0.1, left):.3f}", *options, *safer]
+        cmd = train_command(backend, data_dir, out_dir, ckpt_dir,
+                            str(hours) if i == 0 else f"{max(0.1, left):.3f}", [*options, *safer])
         log("[kaggle] " + " ".join(cmd))
         code = subprocess.run(cmd, cwd=REPO_ROOT).returncode
         if code in (0, 3):           # complete, or a normal stop (time limit / stop signal): checkpoint saved

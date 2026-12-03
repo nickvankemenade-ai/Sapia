@@ -43,7 +43,7 @@ def load_model(ckpt_path: Path, device: torch.device) -> tuple[GPT, dict]:
     model = GPT(model_config_from_dict(ckpt["model_config"]))
     model.load_state_dict(strip_compile_prefix(ckpt["model"]))
     model.to(device).eval()
-    meta = {k: ckpt.get(k) for k in ("step", "tokens_seen", "tokenizer", "eot_token", "last_val_loss", "precision",
+    meta = {k: ckpt.get(k) for k in ("step", "tokens_seen", "tokenizer", "eot_token", "last_val_loss", "precision", "train_config",
                                      "chat_format")}
     return model, meta
 

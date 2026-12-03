@@ -203,7 +203,7 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
     devices = jax.devices()
     platform_name = devices[0].platform
     on_tpu = platform_name == "tpu"
-    if not on_tpu and not allow_cpu:
+    if not on_tpu and not (allow_cpu or cfg.dry_run):       # a dry run trains nothing: fine on CPU
         raise ConfigError(f"--tpu-jax found no TPU (JAX sees {len(devices)} {platform_name} device(s)). On Kaggle, "
                           "choose Accelerator: TPU v5e-8 and install jax[tpu] (see docs/KAGGLE.md).")
     n_dev = len(devices)
@@ -253,6 +253,7 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
 
         host_params = jm.params_from_torch(strip_compile_prefix(ckpt["model"]), mc)
         host_opt = jm.opt_state_from_torch(ckpt["optimizer"], host_params, mc, layout, cfg.optimizer)
+        ckpt["model"] = ckpt["optimizer"] = None           # converted: free the torch copies before the device copy
         origin = ckpt.get("versions", {}).get("backend", "unknown backend")
         log(f"resuming from {ckpt_path} (step {ckpt['step']}, {ckpt.get('tokens_seen', 0):,} tokens; saved by {origin})")
     else:
@@ -616,6 +617,24 @@ def _train_jax(cfg: TrainConfig, out_dir: Path, log: Callable[[str], None], stop
                     raise
                 compile_phases([phase])
                 batch = jax.device_put(np.asarray(jax.device_get(batch)).reshape(shape_for(phase)), batch_sh)
+
+    if cfg.dry_run:
+        # Everything a session does before compiling (resume, sharding, data position), then the
+        # loss of the resumed weights on the first rows of the next step's batch: a trained
+        # checkpoint scores near its logged loss, untrained weights near ln(vocab).
+        rows = np.asarray(jax.device_get(next_step_batch()))
+        rows = rows.reshape(-1, rows.shape[-1])[:2]
+        t_l = time.time()
+        loss_fn = jax.jit(lambda p, toks: jm.forward_loss(p, toks, mc, jm.xla_attention, dtype, "full")[1])
+        loss = float(loss_fn(params, jnp.asarray(rows)))
+        loader.close()
+        result = {"status": "dry_run", "step": step, "tokens_seen": tokens_seen, "phase": phase, "loss": loss,
+                  "rows": len(rows), "batch_shape": list(shape_for(phase)), "n_params": n_params,
+                  "vocab_size": mc.vocab_size}
+        atomic_write_json(out_dir / "dry_run.json", result)
+        log(f"dry run: resumed at step {step}, {tokens_seen:,} tokens, phase {phase}, step batch {shape_for(phase)}; "
+            f"loss on {len(rows)} rows of the next batch {loss:.4f} ({time.time() - t_l:.0f}s). Nothing trained.")
+        return result
 
     # Compile every phase this session can still reach now, so that a problem with the anneal
     # shape shows up in the first minutes rather than hours into the session.

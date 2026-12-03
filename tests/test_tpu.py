@@ -264,6 +264,35 @@ def test_kaggle_smoke_test_runs_the_real_jax_code(tmp_path):
     assert kg.smoke_test(tmp_path / "mix", log=lines.append, out=tmp_path / "smoke"), "\n".join(lines)
 
 
+def test_kaggle_check_resumes_the_real_checkpoint_with_the_session_command(tmp_path):
+    """The check runs the session's own training command with --dry_run on a real checkpoint."""
+    pytest.importorskip("jax")
+    from sapia import kaggle as kg
+    _write_mix(tmp_path / "input" / "d", {"fineweb_edu": "main", "ultrachat": "anneal"})
+    merge_mixes(find_mixes(tmp_path / "input"), tmp_path / "mix", log=lambda s: None)
+    assert kg.smoke_test(tmp_path / "mix", log=lambda s: None, out=tmp_path / "run")
+    ckpt_dir, step = kg.find_resume_point([tmp_path / "run"])
+    tiny = ["--model.n_layer", "2", "--model.n_head", "2", "--model.n_kv_head", "1", "--model.d_model", "64",
+            "--model.mlp_hidden", "128", "--model.block_size", "64", "--main_block_size", "32",
+            "--tpu_tokens_per_chip", "128", "--target_tokens_per_step", "2048"]
+    out = tmp_path / "check"
+    cmd = kg.train_command("tpu-jax", tmp_path / "mix", out, ckpt_dir, "8.0", tiny)
+    lines = []
+    assert kg.resume_test(cmd, step, ckpt_dir, out, log=lines.append), "\n".join(lines)
+    res = json.loads((out / "dry_run.json").read_text())
+    assert res["status"] == "dry_run" and res["step"] == step == 6
+    assert not list_checkpoints(out / "checkpoints")                      # nothing trained or saved
+    # weights that do not match the logged loss are caught
+    m = ckpt_dir.parent / "metrics.jsonl"
+    m.write_text(m.read_text() + json.dumps({"kind": "train", "step": step, "loss": 0.5}) + "\n")
+    lines.clear()
+    assert not kg.resume_test(cmd, step, ckpt_dir, out, log=lines.append)
+    assert "not the trained weights" in "\n".join(lines)
+    # a wrong model is refused, not silently started fresh
+    assert not kg.resume_test(kg.train_command("tpu-jax", tmp_path / "mix", out, ckpt_dir, "8.0", tiny[2:]),
+                              step, ckpt_dir, out, log=lambda s: None)
+
+
 def test_kaggle_restarts_a_crashed_training_safer(kaggle_env, monkeypatch):
     kg, inputs, work, prev, calls = kaggle_env
     monkeypatch.setattr(kg, "fetch_previous_output", lambda k, dest, log=print: True)
